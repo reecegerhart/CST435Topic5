@@ -1,102 +1,48 @@
-"""Shared pytest fixtures.
-
-The schema, health, and numerical tests run WITHOUT any cloud access by stubbing
-the db module with an in-memory store. The Supabase round-trip test is skipped
-unless real credentials are present, so `pytest` stays green in CI/offline.
-"""
+"""Shared fixtures. Endpoint tests run WITHOUT cloud access: the db module is
+replaced by an in-memory fake, and models use a 1-epoch fallback in a temp dir."""
 from __future__ import annotations
 
-import os
+import sys
+from pathlib import Path
 
 import pytest
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "ui"))   # lets tests import ui/api_client.py
+
 
 @pytest.fixture
-def client(monkeypatch):
-    """A TestClient with the Supabase layer stubbed by an in-memory fake."""
-    from fastapi.testclient import TestClient
-
+def fake_db(monkeypatch):
     from api import db
+    store = {"inferences": [], "refreshes": 0}
 
-    store = {
-        "datasets": {},
-        "runs": {},
-        "artifacts": {},
-        "sequence_metadata": [],
-    }
-    counters = {"datasets": 0, "runs": 0}
-
-    def insert_dataset(name, n_rows, seq_len, vocab_size, n_classes, seed):
-        counters["datasets"] += 1
-        row = {
-            "id": counters["datasets"],
-            "name": name,
-            "n_rows": n_rows,
-            "seq_len": seq_len,
-            "vocab_size": vocab_size,
-            "n_classes": n_classes,
-            "seed": seed,
-            "created_at": "2026-01-01T00:00:00+00:00",
-        }
-        store["datasets"][row["id"]] = row
+    def insert_inference(model, input_sha256, output, latency_ms):
+        row = {"id": len(store["inferences"]) + 1, "model": model,
+               "input_sha256": input_sha256, "output": output, "latency_ms": latency_ms}
+        store["inferences"].append(row)
         return row
 
-    def get_dataset(dataset_id):
-        return store["datasets"].get(dataset_id)
+    def refresh():
+        store["refreshes"] += 1
 
-    def insert_run(dataset_id, lr, batch_size, epochs, metrics, model_b64):
-        counters["runs"] += 1
-        row = {
-            "id": counters["runs"],
-            "dataset_id": dataset_id,
-            "lr": lr,
-            "batch_size": batch_size,
-            "epochs": epochs,
-            "accuracy": metrics["accuracy"],
-            "macro_f1": metrics["macro_f1"],
-            "created_at": "2026-01-01T00:00:00+00:00",
-        }
-        store["runs"][row["id"]] = row
-        store["artifacts"][row["id"]] = model_b64
-        return row
-
-    def get_run(run_id):
-        return store["runs"].get(run_id)
-
-    def get_run_artifact(run_id):
-        return store["artifacts"].get(run_id)
-
-    def latest_runs(limit=50):
-        return list(store["runs"].values())[-limit:][::-1]
-
-    def insert_sequence_metadata(run_id, sha256, length, label, class_name, confidence):
-        row = {
-            "id": len(store["sequence_metadata"]) + 1,
-            "run_id": run_id,
-            "sha256": sha256,
-            "length": length,
-            "label": label,
-            "class_name": class_name,
-            "confidence": confidence,
-        }
-        store["sequence_metadata"].append(row)
-        return row
+    def read():
+        return [{"model": r["model"], "bucket": "2026-01-01T00:00:00+00:00", "n": 1,
+                 "median_ms": r["latency_ms"], "p95_ms": r["latency_ms"],
+                 "mean_ms": r["latency_ms"]} for r in store["inferences"]]
 
     monkeypatch.setattr(db, "ping", lambda: True)
-    monkeypatch.setattr(db, "insert_dataset", insert_dataset)
-    monkeypatch.setattr(db, "get_dataset", get_dataset)
-    monkeypatch.setattr(db, "insert_run", insert_run)
-    monkeypatch.setattr(db, "get_run", get_run)
-    monkeypatch.setattr(db, "get_run_artifact", get_run_artifact)
-    monkeypatch.setattr(db, "latest_runs", latest_runs)
-    monkeypatch.setattr(db, "insert_sequence_metadata", insert_sequence_metadata)
+    monkeypatch.setattr(db, "insert_inference", insert_inference)
+    monkeypatch.setattr(db, "refresh_benchmarks", refresh)
+    monkeypatch.setattr(db, "read_benchmarks", read)
+    return store
 
+
+@pytest.fixture
+def client(fake_db, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("TRIOFORMER_ARTIFACT_DIR", str(tmp_path))
+    monkeypatch.setenv("TRIOFORMER_FALLBACK_EPOCHS", "1")
     from api.main import app
-
     with TestClient(app) as c:
-        c._store = store  # expose for assertions
+        c.store = fake_db
         yield c
-
-
-def has_supabase_creds() -> bool:
-    return bool(os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_SERVICE_KEY"))
