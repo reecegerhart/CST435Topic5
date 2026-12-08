@@ -1,78 +1,39 @@
--- 001_init.sql
--- Tables for the "Former-It" product: from-scratch Transformer encoder classifier.
--- Apply this in the Supabase dashboard: SQL Editor -> New query -> paste -> Run.
+-- 001_init.sql  --  TrioFormer data layer.
+-- Supabase dashboard: SQL Editor -> New query -> paste -> Run.
 
--- ---------------------------------------------------------------------------
--- datasets: one row per synthetic sequence dataset. Only the generation
--- PARAMETERS are stored -- the symbol sequences are regenerated deterministically
--- from `seed`, so no raw sequences live in the database.
--- ---------------------------------------------------------------------------
-create table if not exists datasets (
-    id          bigint generated always as identity primary key,
-    name        text        not null,
-    n_rows      integer     not null,
-    seq_len     integer     not null,
-    vocab_size  integer     not null,
-    n_classes   integer     not null,
-    seed        integer     not null,
-    created_at  timestamptz not null default now()
+-- One row per served model inference. We store a HASH of the input, never the
+-- raw input, plus the model's output and the SERVER-SIDE latency.
+create table if not exists inferences (
+    id           bigint generated always as identity primary key,
+    model        text             not null check (model in ('encoder','decoder','encdec')),
+    input_sha256 text             not null,
+    output       jsonb            not null,
+    latency_ms   double precision not null,
+    created_at   timestamptz      not null default now()
 );
+create index if not exists idx_inferences_model_created on inferences (model, created_at);
 
--- ---------------------------------------------------------------------------
--- runs: one row per training job (held-out metrics). Anon-readable.
--- ---------------------------------------------------------------------------
-create table if not exists runs (
-    id          bigint generated always as identity primary key,
-    dataset_id  bigint      not null references datasets (id) on delete cascade,
-    lr          double precision not null,
-    batch_size  integer     not null,
-    epochs      integer     not null,
-    accuracy    double precision not null,
-    macro_f1    double precision not null,
-    created_at  timestamptz not null default now()
-);
+-- Median / p95 / mean latency per model per minute. The UI's Latency History
+-- tab charts this view directly. (Change 'minute' to 'hour' for a long-lived deployment.)
+drop materialized view if exists benchmarks;
+create materialized view benchmarks as
+select model,
+       date_trunc('minute', created_at)                                as bucket,
+       count(*)                                                        as n,
+       percentile_cont(0.5)  within group (order by latency_ms)        as median_ms,
+       percentile_cont(0.95) within group (order by latency_ms)        as p95_ms,
+       avg(latency_ms)                                                 as mean_ms
+from inferences
+group by model, date_trunc('minute', created_at);
 
--- ---------------------------------------------------------------------------
--- run_artifacts: the fitted Transformer, base64-encoded. Not anon-readable.
--- ---------------------------------------------------------------------------
-create table if not exists run_artifacts (
-    run_id      bigint      primary key references runs (id) on delete cascade,
-    model_b64   text        not null,
-    created_at  timestamptz not null default now()
-);
+-- Materialized views do not refresh themselves. The API calls this on /benchmarks.
+create or replace function refresh_benchmarks() returns void
+language sql security definer as $$ refresh materialized view benchmarks $$;
+revoke all on function refresh_benchmarks() from public, anon, authenticated;
+grant execute on function refresh_benchmarks() to service_role;
 
--- ---------------------------------------------------------------------------
--- sequence_metadata: one row per served prediction. We store the sequence's
--- SHA-256 hash + length + predicted class -- NEVER the raw symbols (privacy
--- invariant).
--- ---------------------------------------------------------------------------
-create table if not exists sequence_metadata (
-    id          bigint generated always as identity primary key,
-    run_id      bigint      not null references runs (id) on delete cascade,
-    sha256      text        not null,
-    length      integer     not null,
-    label       integer     not null,
-    class_name  text        not null,
-    confidence  double precision not null,
-    created_at  timestamptz not null default now()
-);
-
-create index if not exists idx_runs_dataset_id          on runs (dataset_id);
-create index if not exists idx_runs_created_at           on runs (created_at desc);
-create index if not exists idx_sequence_metadata_run_id  on sequence_metadata (run_id);
-
--- ---------------------------------------------------------------------------
--- Row Level Security. The Streamlit "Run History" tab reads `runs` with the
--- ANON key, so we allow anonymous SELECT on runs only. The API uses the
--- SERVICE-ROLE key which bypasses RLS, so all writes stay server-side.
--- ---------------------------------------------------------------------------
-alter table datasets          enable row level security;
-alter table runs              enable row level security;
-alter table run_artifacts     enable row level security;
-alter table sequence_metadata enable row level security;
-
-drop policy if exists "anon can read runs" on runs;
-create policy "anon can read runs"
-    on runs for select
-    to anon
-    using (true);
+-- Row Level Security: the anon key (UI tier) can read NOTHING in `inferences`,
+-- and can only SELECT the aggregated `benchmarks` view (no inputs, no outputs).
+alter table inferences enable row level security;
+revoke all on benchmarks from anon, authenticated;
+grant select on benchmarks to anon;
