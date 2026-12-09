@@ -1,51 +1,50 @@
-"""FastAPI model service -- Cloud #2 (deployed on Render.com).
+"""TrioFormer FastAPI service (deployed on Render).
 
-Responsibilities:
-  * expose the Transformer classifier behind HTTP so the Streamlit UI can call it
-    over HTTPS,
-  * read dataset parameters from Supabase before training,
-  * write run rows, model artifacts, and sequence metadata (hash only) back.
+Seven endpoints:
+    POST /encoder/classify   POST /decoder/generate   POST /encdec/transduce
+    POST /compare            GET  /benchmarks         GET  /healthz   GET /version
 
-There is NO UI code here and NO business logic in the UI -- separation of
-concerns across the three clouds. This is "Former-It": sequence classification
-with a from-scratch tiny Transformer encoder that returns per-head self-attention
-matrices so a client can see *which positions attend to which*.
+Every model endpoint measures server-side latency, then writes
+(model, input hash, output, latency_ms) to Supabase BEFORE responding. If the
+data layer is down the endpoint still answers and says ``logged: false`` --
+it never pretends a row was written.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
+from contextlib import asynccontextmanager
 
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import db
-from api.training import predict_seq, train_transformer
-from shared.data import CLASS_NAMES, N_CLASSES, VOCAB_SIZE, generate_one
+from api import db, inference
 from shared.schemas import (
-    ClassesResponse,
-    ClassMetrics,
-    Dataset,
-    DatasetCreate,
-    Health,
-    PredictRequest,
-    PredictResponse,
-    PredictSampleRequest,
-    Run,
-    TrainRequest,
-    TrainResponse,
-    Version,
+    BenchmarksResponse, CompareRequest, CompareResponse, DecoderRequest,
+    DecoderResponse, EncDecRequest, EncDecResponse, EncoderRequest,
+    EncoderResponse, Health, Version,
 )
+
+log = logging.getLogger("trioformer")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.registry = inference.Registry.from_env()
+    app.state.registry.load_all()          # load (or quick-train) before serving
+    yield
+
 
 app = FastAPI(
-    title="Former-It API",
-    description="From-scratch Transformer encoder classifier for the three-cloud stack.",
+    title="TrioFormer API",
+    description="Side-by-side encoder, decoder and encoder-decoder inference.",
     version="1.0.0",
+    lifespan=lifespan,
 )
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.environ.get("ALLOWED_ORIGINS", "*").split(","),
@@ -54,180 +53,124 @@ app.add_middleware(
 )
 
 
+def _reg(request: Request) -> inference.Registry:
+    return request.app.state.registry
+
+
+def _hash(model: str, payload) -> str:
+    """sha256 over the model name + input. Set INPUT_HASH_SALT so the hash of a
+    tiny input space (5 symbols) cannot be reversed by brute force."""
+    salt = os.environ.get("INPUT_HASH_SALT", "")
+    blob = json.dumps({"m": model, "x": payload}, sort_keys=True)
+    return hashlib.sha256((salt + blob).encode()).hexdigest()
+
+
+def _log(model: str, sha: str, output: dict, latency_ms: float) -> bool:
+    try:
+        db.insert_inference(model, sha, output, latency_ms)
+        return True
+    except Exception as exc:  # data layer down: degrade, don't fail the request
+        log.warning("inference not logged: %s", exc)
+        return False
+
+
+def _encoder(reg, req: EncoderRequest) -> EncoderResponse:
+    r = inference.run_encoder(reg, req.sequence, req.use_positional_encoding)
+    sha = _hash("encoder", {"s": req.sequence, "pe": req.use_positional_encoding})
+    logged = _log("encoder", sha, {"class_name": r["class_name"], "confidence": r["confidence"]},
+                  r["latency_ms"])
+    return EncoderResponse(sequence=req.sequence, positional_encoding=req.use_positional_encoding,
+                           input_sha256=sha, logged=logged, **r)
+
+
+def _decoder(reg, prefix, total_len) -> DecoderResponse:
+    r = inference.run_decoder(reg, prefix, total_len)
+    sha = _hash("decoder", {"p": prefix, "n": total_len})
+    logged = _log("decoder", sha, {"tokens": r["tokens"]}, r["latency_ms"])
+    return DecoderResponse(input_sha256=sha, logged=logged, **r)
+
+
+def _encdec(reg, sequence) -> EncDecResponse:
+    r = inference.run_encdec(reg, sequence)
+    sha = _hash("encdec", sequence)
+    logged = _log("encdec", sha, {"output": r["output"]}, r["latency_ms"])
+    return EncDecResponse(input_sha256=sha, logged=logged, **r)
+
+
+@app.post("/encoder/classify", response_model=EncoderResponse, tags=["models"])
+def encoder_classify(req: EncoderRequest, request: Request) -> EncoderResponse:
+    """ENCODER: is this sequence a palindrome? Returns per-head attention."""
+    return _encoder(_reg(request), req)
+
+
+@app.post("/decoder/generate", response_model=DecoderResponse, tags=["models"])
+def decoder_generate(req: DecoderRequest, request: Request) -> DecoderResponse:
+    """DECODER: continue a palindrome from its first symbols."""
+    return _decoder(_reg(request), req.prefix, req.total_len)
+
+
+@app.post("/encdec/transduce", response_model=EncDecResponse, tags=["models"])
+def encdec_transduce(req: EncDecRequest, request: Request) -> EncDecResponse:
+    """ENCODER-DECODER: rewrite the sequence reversed (cross-attention heatmaps)."""
+    return _encdec(_reg(request), req.sequence)
+
+
+@app.post("/compare", response_model=CompareResponse, tags=["models"])
+def compare(req: CompareRequest, request: Request) -> CompareResponse:
+    """All three archetypes on ONE input; each logs its own latency row."""
+    reg = _reg(request)
+    seq = req.sequence
+    enc = _encoder(reg, EncoderRequest(sequence=seq))
+    dec = _decoder(reg, seq[: max(1, len(seq) // 2)], len(seq))
+    ed = _encdec(reg, seq)
+    return CompareResponse(
+        sequence=seq, encoder=enc, decoder=dec, encdec=ed,
+        total_server_ms=enc.latency_ms + dec.latency_ms + ed.latency_ms,
+    )
+
+
+@app.get("/benchmarks", response_model=BenchmarksResponse, tags=["ops"])
+def benchmarks() -> BenchmarksResponse:
+    """Refresh the benchmarks materialized view, then return it."""
+    try:
+        refreshed = True
+        try:
+            db.refresh_benchmarks()
+        except Exception as exc:
+            log.warning("benchmarks refresh failed: %s", exc)
+            refreshed = False
+        rows = db.read_benchmarks()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"data layer unavailable: {exc}")
+    return BenchmarksResponse(refreshed=refreshed, rows=[
+        {"model": r["model"], "bucket": str(r["bucket"]), "n": int(r["n"]),
+         "median_ms": float(r["median_ms"]), "p95_ms": float(r["p95_ms"]),
+         "mean_ms": float(r["mean_ms"])} for r in rows
+    ])
+
+
+@app.get("/healthz", response_model=Health, tags=["ops"])
+def healthz(request: Request) -> Health:
+    reg = getattr(request.app.state, "registry", None)
+    models = reg.status() if reg else {}
+    model_ok = bool(models) and all(models.values())
+    data_ok = db.ping()
+    return Health(status="ok" if (model_ok and data_ok) else "degraded",
+                  model_loader=model_ok, models=models, data_client=data_ok)
+
+
 def _git_sha() -> str:
     if os.environ.get("RENDER_GIT_COMMIT"):
         return os.environ["RENDER_GIT_COMMIT"][:7]
     try:
-        return (
-            subprocess.check_output(["git", "rev-parse", "--short", "HEAD"])
-            .decode()
-            .strip()
-        )
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
+                                       stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
         return "unknown"
 
 
-def _project_ref() -> str | None:
-    url = os.environ.get("SUPABASE_URL", "")
-    if url.startswith("https://"):
-        return url.split("//", 1)[1].split(".", 1)[0]
-    return None
-
-
-def _artifact_or_404(run_id: int) -> str:
-    model_b64 = db.get_run_artifact(run_id)
-    if model_b64 is None:
-        raise HTTPException(status_code=404, detail="run_id not found")
-    return model_b64
-
-
-def _seq_sha256(sequence: list[int]) -> str:
-    """Stable hash of the symbol sequence (no raw symbols are ever stored)."""
-    return hashlib.sha256(json.dumps(sequence).encode()).hexdigest()
-
-
-# ---------------------------------------------------------------------------
-# datasets
-# ---------------------------------------------------------------------------
-@app.post("/datasets", response_model=Dataset, tags=["datasets"])
-def create_dataset(req: DatasetCreate) -> Dataset:
-    """Register a synthetic sequence dataset (parameters only; symbols come from seed)."""
-    row = db.insert_dataset(
-        name=req.name,
-        n_rows=req.n_rows,
-        seq_len=req.seq_len,
-        vocab_size=VOCAB_SIZE,
-        n_classes=N_CLASSES,
-        seed=req.seed,
-    )
-    return Dataset(**{k: row[k] for k in Dataset.model_fields})
-
-
-# ---------------------------------------------------------------------------
-# training
-# ---------------------------------------------------------------------------
-@app.post("/train", response_model=TrainResponse, tags=["training"])
-def train(req: TrainRequest) -> TrainResponse:
-    """Read dataset params from Supabase, train the model, persist run + artifact."""
-    dataset = db.get_dataset(req.dataset_id)
-    if dataset is None:
-        raise HTTPException(status_code=404, detail="dataset_id not found")
-
-    metrics, model_b64, _loss = train_transformer(
-        n_rows=dataset["n_rows"],
-        seq_len=dataset["seq_len"],
-        seed=dataset["seed"],
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-        test_size=req.test_size,
-    )
-    run = db.insert_run(
-        dataset_id=req.dataset_id,
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-        metrics=metrics,
-        model_b64=model_b64,
-    )
-    return TrainResponse(run_id=run["id"], metrics=ClassMetrics(**metrics))
-
-
-@app.get("/runs/{run_id}", response_model=Run, tags=["training"])
-def get_run(run_id: int) -> Run:
-    row = db.get_run(run_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="run_id not found")
-    return Run(**{k: row[k] for k in Run.model_fields})
-
-
-@app.get("/runs", response_model=list[Run], tags=["training"])
-def list_runs() -> list[Run]:
-    rows = db.latest_runs(limit=50)
-    return [Run(**{k: r[k] for k in Run.model_fields}) for r in rows]
-
-
-# ---------------------------------------------------------------------------
-# prediction  (per-head self-attention explainability)
-# ---------------------------------------------------------------------------
-def _predict_sequence(
-    run_id: int, sequence: list[int], true_class: str | None
-) -> PredictResponse:
-    model_b64 = _artifact_or_404(run_id)
-    result = predict_seq(model_b64, sequence)
-    sha256 = _seq_sha256(sequence)
-    db.insert_sequence_metadata(
-        run_id=run_id,
-        sha256=sha256,
-        length=len(sequence),
-        label=result["label"],
-        class_name=result["class_name"],
-        confidence=result["confidence"],
-    )
-    return PredictResponse(
-        run_id=run_id,
-        sequence=sequence,
-        sequence_sha256=sha256,
-        true_class=true_class,
-        **result,
-    )
-
-
-@app.post("/predict", response_model=PredictResponse, tags=["prediction"])
-def predict(req: PredictRequest) -> PredictResponse:
-    """Classify a symbol sequence and return per-layer, per-head attention.
-
-    Only the sequence's sha256 hash + length + prediction are logged -- never
-    the raw symbols.
-    """
-    if any(t < 0 or t >= VOCAB_SIZE for t in req.sequence):
-        raise HTTPException(
-            status_code=422, detail=f"symbol ids must be in [0, {VOCAB_SIZE})"
-        )
-    return _predict_sequence(req.run_id, req.sequence, true_class=None)
-
-
-@app.post("/predict_sample", response_model=PredictResponse, tags=["prediction"])
-def predict_sample(req: PredictSampleRequest) -> PredictResponse:
-    """Generate a synthetic sequence, classify it, and return attention matrices.
-
-    Lets the UI demonstrate the model without the user typing a sequence.
-    """
-    kind = (
-        req.true_class
-        if (req.true_class is None or req.true_class < N_CLASSES)
-        else None
-    )
-    seq, label = generate_one(seed=req.seed, kind=kind)
-    return _predict_sequence(
-        req.run_id, [int(t) for t in seq], true_class=CLASS_NAMES[label]
-    )
-
-
-# ---------------------------------------------------------------------------
-# meta
-# ---------------------------------------------------------------------------
-@app.get("/classes", response_model=ClassesResponse, tags=["meta"])
-def classes() -> ClassesResponse:
-    """Return the class labels the model predicts over."""
-    return ClassesResponse(classes=CLASS_NAMES, n_classes=N_CLASSES)
-
-
-# ---------------------------------------------------------------------------
-# ops
-# ---------------------------------------------------------------------------
-@app.get("/healthz", response_model=Health, tags=["ops"])
-def healthz() -> Health:
-    supabase_ok = db.ping()
-    model_ok = torch.tensor([1.0]).sum().item() == 1.0
-    status = "ok" if (supabase_ok and model_ok) else "degraded"
-    return Health(status=status, model_loader=model_ok, supabase=supabase_ok)
-
-
 @app.get("/version", response_model=Version, tags=["ops"])
 def version() -> Version:
-    return Version(
-        git_sha=_git_sha(),
-        torch_version=torch.__version__,
-        supabase_project_ref=_project_ref(),
-    )
+    url = os.environ.get("SUPABASE_URL", "")
+    ref = url.split("//", 1)[1].split(".", 1)[0] if url.startswith("https://") else None
+    return Version(git_sha=_git_sha(), torch_version=torch.__version__, supabase_project_ref=ref)
