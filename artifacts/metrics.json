@@ -1,0 +1,20 @@
+{
+  "encoder": {
+    "accuracy": 0.9766666666666667,
+    "macro_f1": 0.9766664074045268,
+    "final_loss": 0.08746151939034462,
+    "train_seconds": 9.1
+  },
+  "decoder": {
+    "completion_exact_match": 1.0,
+    "second_half_token_accuracy": 1.0,
+    "final_loss": 0.8089440989494324,
+    "train_seconds": 11.4
+  },
+  "encdec": {
+    "reverse_exact_match": 1.0,
+    "token_accuracy": 1.0,
+    "final_loss": 2.6316083943432507e-05,
+    "train_seconds": 53.9
+  }
+}
